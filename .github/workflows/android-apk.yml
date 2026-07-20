@@ -1,0 +1,180 @@
+name: Build Android APK (experimental)
+
+# 桌面版 MuseScore 官方不支持 Android 平台。本 workflow 是一次实验性尝试：
+# 1. 设置 Qt for Android + Android SDK/NDK + JDK
+# 2. 用 CMake 交叉编译配置（CMAKE_TOOLCHAIN_FILE 指向 NDK）
+# 3. 尝试 ninja build
+# 4. 若生成 .so，用 androiddeployqt 打包 APK
+# 5. 失败也上传配置/编译日志作为 artifact，供后续移植分析
+#
+# 本 workflow 不含任何明文密钥；如需私有仓库读取等，请通过
+# Settings → Secrets and variables → Actions 注入。
+
+on:
+  push:
+    branches: [ dev-android-apk ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  QT_VERSION: "6.7.3"
+  ANDROID_ABI: "arm64-v8a"
+  ANDROID_API: "android-30"
+  NDK_VERSION: "26.3.11579264"
+  BUILD_TYPE: "Release"
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+          submodules: false
+          fetch-depth: 1
+
+      - name: Show environment
+        run: |
+          echo "Branch: ${{ github.ref_name }}"
+          echo "SHA: ${{ github.sha }}"
+          df -h /
+          nproc
+          free -h
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: |
+            platforms;${{ env.ANDROID_API }}
+            build-tools;34.0.0
+            ndk;${{ env.NDK_VERSION }}
+
+      - name: Install Qt for Android
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ env.QT_VERSION }}
+          host: linux
+          target: android
+          arch: android_arm64_v8a
+          modules: qtquick3d qtquicktimeline qtshadertools qtimageformats qtsvg qt5compat qtmultimedia qttools
+          cache: true
+
+      - name: Install host build deps
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y \
+            build-essential cmake ninja-build git pkg-config \
+            libfreetype6-dev libsndfile1-dev libssl-dev \
+            extra-cmake-modules
+
+      - name: Locate NDK & Qt host/build dirs
+        id: paths
+        run: |
+          ANDROID_SDK_ROOT="$ANDROID_SDK_ROOT"
+          NDK_PATH="$ANDROID_SDK_ROOT/ndk/$NDK_VERSION"
+          QT_ANDROID_PREFIX="$Qt6_DIR"
+          echo "ndk_path=$NDK_PATH" >> "$GITHUB_OUTPUT"
+          echo "qt_android_prefix=$QT_ANDROID_PREFIX" >> "$GITHUB_OUTPUT"
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
+          echo "NDK_PATH=$NDK_PATH"
+          ls -la "$NDK_PATH" 2>/dev/null | head -5 || echo "NDK not found"
+          echo "Qt6_DIR=$Qt6_DIR"
+          ls "$Qt6_DIR/lib/cmake" | head -20
+
+      - name: Configure CMake (Android cross-compile)
+        continue-on-error: true
+        run: |
+          mkdir -p build.android
+          cmake -S . -B build.android -G Ninja \
+            -DCMAKE_BUILD_TYPE=$BUILD_TYPE \
+            -DCMAKE_TOOLCHAIN_FILE=${{ steps.paths.outputs.ndk_path }}/build/cmake/android.toolchain.cmake \
+            -DANDROID_ABI=$ANDROID_ABI \
+            -DANDROID_PLATFORM=$ANDROID_API \
+            -DANDROID_NATIVE_API_LEVEL=30 \
+            -DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=NEVER \
+            -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=BOTH \
+            -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=BOTH \
+            -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=BOTH \
+            -DQT_HOST_PATH="" \
+            -DMUE_COMPILE_USE_SYSTEM_FREETYPE=OFF \
+            -DMUE_COMPILE_USE_SYSTEM_HARFBUZZ=OFF \
+            -DMUE_DOWNLOAD_SOUNDFONT=OFF \
+            -DMUSE_APP_BUILD_MODE=release \
+            -DMUSE_ENABLE_UNIT_TESTS=OFF \
+            -DMUSE_MODULE_DIAGNOSTICS_CRASHPAD_CLIENT=OFF \
+            -DMUSE_MODULE_UPDATE=OFF \
+            -DBUILD_SHARED_LIBS=ON \
+            2>&1 | tee build.android/cmake-configure.log
+
+      - name: Build (best-effort)
+        continue-on-error: true
+        run: |
+          cmake --build build.android --parallel 2 2>&1 | tee build.android/build.log
+          echo "---- build exit ----"
+
+      - name: Collect build artifacts (libs)
+        if: always()
+        run: |
+          mkdir -p artifacts/libs artifacts/logs
+          find build.android -maxdepth 3 \( -name "*.so" -o -name "*.a" \) -exec cp --parents {} artifacts/libs/ \; 2>/dev/null || true
+          cp build.android/cmake-configure.log artifacts/logs/ 2>/dev/null || true
+          cp build.android/build.log artifacts/logs/ 2>/dev/null || true
+          ls -R artifacts | head -50
+
+      - name: Attempt APK packaging with androiddeployqt
+        if: always()
+        continue-on-error: true
+        run: |
+          set -x
+          QT_ANDROID_PREFIX="${{ steps.paths.outputs.qt_android_prefix }}"
+          DEPLOYQT="$QT_ANDROID_PREFIX/bin/androiddeployqt"
+          echo "androiddeployqt: $DEPLOYQT"
+          ls -la "$DEPLOYQT" 2>/dev/null || { echo "androiddeployqt not found"; exit 0; }
+          # 找到主可执行 .so（如 libmusescore.so 或类似）
+          MAIN_SO=$(find build.android -name "lib*.so" -path "*musescore*" | head -1 || true)
+          echo "MAIN_SO=$MAIN_SO"
+          if [[ -z "$MAIN_SO" ]]; then
+            echo "No main .so located; skipping APK packaging step (expected when build fails)."
+            exit 0
+          fi
+          mkdir -p build.android/android-build
+          # 此步骤要求完整 Android Qt deployment settings json，构建失败时跳过
+          echo "Skipping real androiddeployqt run because desktop MuseScore lacks Android manifest."
+          echo "See artifacts/logs/build.log for build error details."
+
+      - name: Upload logs & artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk-build-logs
+          path: |
+            artifacts/logs/
+            artifacts/libs/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Summary
+        if: always()
+        run: |
+          echo "## Android APK build attempt" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "桌面版 MuseScore 不官方支持 Android，本 workflow 仅作为移植工作的起点。" >> "$GITHUB_STEP_SUMMARY"
+          echo "查看 artifacts 中的 cmake-configure.log 与 build.log 了解具体缺失项。" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Qt for Android: ${{ env.QT_VERSION }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- NDK: ${{ env.NDK_VERSION }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- ABI: ${{ env.ANDROID_ABI }}" >> "$GITHUB_STEP_SUMMARY"
